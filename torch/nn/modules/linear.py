@@ -160,7 +160,19 @@ class NonDynamicallyQuantizableLinear(Linear):
 
 
 class Bilinear(Module):
-    r"""Applies a bilinear transformation to the incoming data: :math:`y = x_1^T A x_2 + b`.
+    r"""Applies a bilinear transformation to the incoming data.
+
+    Each output feature :math:`k` is computed as
+
+    .. math::
+        y_k = x_1^T A_k x_2 + b_k = \sum_{i,j} x_{1,i} \, A_{k,i,j} \, x_{2,j} + b_k
+
+    where :math:`x_1` and :math:`x_2` are the feature vectors along the last dimension of the two
+    inputs, :math:`A` is :attr:`weight` with :math:`A_k = \text{weight}[k]` of shape
+    :math:`(\text{in1\_features}, \text{in2\_features})`, and :math:`b` is :attr:`bias`
+    (zero if ``bias=False``).
+    The transformation is applied independently over all leading (batch) dimensions, so
+    :math:`y` has :math:`\text{out\_features}` elements per batch entry.
 
     Args:
         in1_features: size of each first input sample, must be > 0

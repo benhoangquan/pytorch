@@ -2455,15 +2455,26 @@ bilinear = _add_docstr(
     r"""
 bilinear(input1, input2, weight, bias=None) -> Tensor
 
-Applies a bilinear transformation to the incoming data:
-:math:`y = x_1^T A x_2 + b`
+Applies a bilinear transformation to the incoming data.
+
+Each output feature :math:`k` is computed as
+
+.. math::
+    y_k = x_1^T A_k x_2 + b_k = \sum_{i,j} x_{1,i} \, A_{k,i,j} \, x_{2,j} + b_k
+
+where :math:`x_1` and :math:`x_2` are the feature vectors along the last dimension of
+:attr:`input1` and :attr:`input2`, :math:`A_k = \text{weight}[k]` has shape
+:math:`(\text{in1\_features}, \text{in2\_features})`, and :math:`b` is :attr:`bias`
+(treated as zero if ``None``). The transformation is applied independently over all
+leading (batch) dimensions, so :math:`y` has :math:`\text{out\_features}` elements per
+batch entry.
 
 Shape:
 
-    - input1: :math:`(N, *, H_{in1})` where :math:`H_{in1}=\text{in1\_features}`
-      and :math:`*` means any number of additional dimensions.
+    - input1: :math:`(*, H_{in1})` where :math:`H_{in1}=\text{in1\_features}`
+      and :math:`*` means any number of additional dimensions including none.
       All but the last dimension of the inputs should be the same.
-    - input2: :math:`(N, *, H_{in2})` where :math:`H_{in2}=\text{in2\_features}`
+    - input2: :math:`(*, H_{in2})` where :math:`H_{in2}=\text{in2\_features}`
     - weight: :math:`(\text{out\_features}, \text{in1\_features},
       \text{in2\_features})`
     - bias: :math:`(\text{out\_features})`
