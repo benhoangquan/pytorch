@@ -1,6 +1,8 @@
 """Pack the collected tests into shards that take equally long, from the times main
 recorded. A shard runs a few test files at a time, each in a lane of its own, and
-the tests marked serial with none beside them."""
+the tests marked serial with none beside them. How long a shard takes follows how
+far its run is when it is planned, and the queues of the machines that can run it:
+its shards go to the first of them, and to the others where jobs wait long for it."""
 
 from __future__ import annotations
 
@@ -8,14 +10,45 @@ import gzip
 import heapq
 import json
 import math
+import os
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
     import argparse
+
+# The jobs that wait for a machine: torchci's query queued_jobs_aggregate, which counts
+# a job while its state is `queued`. Not queued_jobs_by_label, of HUD's metrics page:
+# for the machines that start a job in a container it also counts jobs that run.
+QUEUES = "https://hud.pytorch.org/api/clickhouse/queued_jobs_aggregate?parameters="
+# Of the organization, of the last day, and also the jobs that only just wait.
+ASKED = {"queuedThresholdMinutes": 0, "maxAgeDays": 1, "orgs": ["pytorch"], "repo": ""}
+# A machine for which no job has waited longer than these seconds is free.
+FREE = 300
+# The first machine of a list keeps its jobs until one has waited longer than these
+# seconds for it: an empty queue elsewhere says that nobody waits there, not that
+# machines are handed out there.
+LEAVE = 900
+# What the ARC clusters say of each of their scale sets (named by its machine and five
+# more characters): the runners it may have, which follows the jobs that are there
+# for it. A cluster that hands out machines lets some scale set have runners. One
+# that lets none have any hands none out: it is drained for maintenance
+# (pytorch/ci-infra, osdc-drain.yml), or no job is there, and the two look the same.
+# In Grafana's Prometheus, for a job that has a token for it.
+GRAFANA = "https://pytorchci.grafana.net/api/datasources/proxy/uid/grafanacloud-prom"
+SERIES = "sum by (cluster, name) (gha_capacity_advertised_max_runners)"
+RUNNERS = GRAFANA + "/api/v1/query?query=" + urllib.parse.quote(SERIES)
+# Allowed for when shards are sized to end by a time: the seconds a job takes to get
+# to its first test, and how much longer than planned the slowest shard takes.
+SETUP, OVER = 300, 1.15
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -24,22 +57,129 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     times = "seconds per test on main where the shards run: a file of tools/tci/times"
     parser.add_argument("--times", required=True, help=times)
     parser.add_argument("--target", type=float, default=1200, help="seconds per shard")
+    queue = (
+        "types of machine that can run the shards, in order of preference and with a "
+        "space between them: the shards go to the first, unless jobs have waited long "
+        "for it: then in turn to the others that are free, else all to the one for "
+        "which jobs have waited least. They are then sized to end by --goal, from half "
+        "of --target to one and a half times it, and no shorter than --target where "
+        "their machine is not free. Where the queues cannot be read: the first type. "
+        "Where they or the start of the run cannot: --target. A type whose clusters "
+        "hand out no machine, as during maintenance, is passed over: Grafana says "
+        "it, to GRAFANA_TOKEN. Without its answer: the first type"
+    )
+    parser.add_argument("--queue", metavar="MACHINES", help=queue)
+    goal = "seconds after the start of the run by which the shards of --queue end"
+    parser.add_argument("--goal", type=float, default=3000, help=goal)
     # 3 as on main, whose times were recorded with that many (NUM_PROCS).
     at_once = "test files that a shard runs at a time"
     parser.add_argument("--at-once", type=int, default=3, help=at_once)
     parser.add_argument("--max-shards", type=int, default=256, help="GitHub's limit")
     matrix = (
-        "FILE NAME FIELDS...: append to FILE the jobs of a GitHub matrix that run the "
-        "shards: `NAME=<a JSON object for each>`. Each of FIELDS is a JSON object, what "
-        "a workflow has for the build and for these tests: a job gets their fields, but "
-        "for the lists, and its `shard`. A field that the reports of the tests have too "
-        "(os, cpu_architecture, accelerator, ...) must say what collect found"
+        "FILE NAME FIELDS...: append to FILE what the jobs of a GitHub matrix that run "
+        "the shards go by: `NAME=<a JSON list>`, of each shard its number as `shard` "
+        "and as `tester` the machine of --queue that runs it. Each of FIELDS is a JSON "
+        "object, what a workflow has for the build and for these tests: a field that "
+        "the reports of the tests have too (os, cpu_architecture, accelerator, ...) "
+        "must say what collect found"
     )
     parser.add_argument("--matrix", nargs="+", metavar="ARG", help=matrix)
 
 
 def minutes(seconds: float) -> str:
     return f"{int(seconds // 60)}m {int(seconds % 60):02d}s"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A token goes to the host it is for and no further: an answer that points to
+    another address is an error."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def read(url: str, headers: dict[str, str]) -> Any:
+    """What `url` answers, as JSON, to a request with `headers`."""
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as answer:
+        return json.load(answer)
+
+
+def queues(machines: list[str]) -> tuple[dict[str, float], dict[str, int]]:
+    """For each of `machines`, in their order: the seconds that the job longest in
+    its queue has waited, and the jobs in that queue. Zero where none is queued."""
+    token = os.environ.get("HUD_API_TOKEN")
+    url = QUEUES + urllib.parse.quote(json.dumps(ASKED | {"runnerLabels": machines}))
+    rows = read(url, {"x-hud-internal-bot": token} if token else {})
+    if not isinstance(rows, list):
+        raise ValueError("no list of rows")
+    waits, jobs = dict.fromkeys(machines, 0.0), dict.fromkeys(machines, 0)
+    for row in rows:
+        machine = row["runner_label"]
+        if machine in waits:
+            wait = 60.0 * float(row["max_queue_time_minutes"])
+            waits[machine] = max(waits[machine], wait)
+            jobs[machine] += int(row["num_queued_jobs"])
+    return waits, jobs
+
+
+def waiting(jobs: int, wait: float) -> str:
+    """In words: a queue of `jobs`, the longest in it for `wait` seconds."""
+    return f"{jobs} waiting, the longest {minutes(wait)}" if jobs else "no job waits"
+
+
+def closed(machines: list[str]) -> tuple[set[str] | None, str]:
+    """Those of `machines` that take no job now: no cluster that has them lets a
+    scale set have a runner. Not a machine that no cluster has. None where that
+    cannot be read, and why: it is then not known which of them take jobs."""
+    token = os.environ.get("GRAFANA_TOKEN")
+    if not token:
+        return None, "the runners: not read (no GRAFANA_TOKEN)"
+    # By cluster: the runners its scale sets may have. By machine: its clusters.
+    may: dict[str, float] = {}
+    clusters: dict[str, set[str]] = {}
+    try:
+        answer = read(RUNNERS, {"Authorization": f"Bearer {token}"})
+        for row in answer["data"]["result"]:
+            cluster, name = row["metric"]["cluster"], row["metric"]["name"]
+            may[cluster] = may.get(cluster, 0.0) + float(row["value"][1])
+            clusters.setdefault(name.rsplit("-", 1)[0], set()).add(cluster)
+    except urllib.error.HTTPError as error:
+        return None, f"the runners: no answer (HTTP {error.code})"
+    except Exception as error:  # whatever it is: as without the reading
+        # Its kind, not its text: an error about a header has the token in it.
+        return None, f"the runners: no answer ({type(error).__name__})"
+    if not may:
+        return None, "the runners: no answer (no scale set)"
+    has = {m: clusters[m] for m in machines if m in clusters}
+    return {m for m, of in has.items() if not any(may[c] for c in of)}, ""
+
+
+def pick(waits: dict[str, float], shut: set[str] | None) -> list[str]:
+    """Of the machines of `waits`, which are in order of preference, those to use:
+    the first, unless jobs have waited longer than LEAVE for it. Then the others
+    that are free, else the one for which jobs have waited least. None of `shut`,
+    which take no job, unless all are. The first alone where `shut` is None: an
+    empty queue does not say that a machine takes jobs."""
+    if shut is None:
+        return list(waits)[:1]
+    waits = {m: wait for m, wait in waits.items() if m not in shut} or waits
+    first, *others = waits
+    if waits[first] <= LEAVE:
+        return [first]
+    free = [machine for machine in others if waits[machine] <= FREE]
+    return free or [min(waits, key=waits.__getitem__)]
+
+
+def since_start() -> float:
+    """Seconds since the run of the workflow that this job is part of started."""
+    names = ("GITHUB_API_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID")
+    api, repository, run = (os.environ[name] for name in names)
+    token = os.environ.get("GITHUB_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    started = read(f"{api}/repos/{repository}/actions/runs/{run}", headers)
+    started = datetime.fromisoformat(started["run_started_at"])
+    return time.time() - started.timestamp()
 
 
 def mean_seconds(classes: list[dict[str, Any]], default: float) -> float:
@@ -165,7 +305,9 @@ def pack(
             if tests is not None and file not in unnamed:
                 place[file] = {"and_unnamed": tests}
                 unnamed.add(file)
-    return plan
+    # A test that cannot be cut can leave a shard with nothing: no job for it.
+    full = [shard for shard in plan if shard["alone"] or any(shard["lanes"])]
+    return full or plan[:1]
 
 
 def run(args: argparse.Namespace) -> None:
@@ -208,18 +350,52 @@ def run(args: argparse.Namespace) -> None:
             kept = {t: seconds[t] + each for t in r["tests"] if (t in marked) == serial}
             if kept:
                 tests[file] = (load, kept)
-    shards = pack(beside, alone, args.target, args.at_once, args.max_shards)
+    # A run ends with the last of its environments, and the others gain nothing by
+    # ending sooner: a shard is as long as lets its job end by the goal, counted from
+    # the start of the run, after the job's way to its tests. So an environment has
+    # the fewest shards that end it in time, from half of the usual length to one
+    # and a half times it. Where jobs have waited for the machine that runs them, more
+    # shards would only wait with them: a shard is then no shorter than usual.
+    target, said = args.target, ""
+    # The machines that can run the shards, and those that do: the first, unless jobs
+    # have waited long for it. Then in turn the others that are free, else the one
+    # for which jobs have waited least. The first where no queue can be read.
+    machines = str(args.queue or "").split()
+    # Not one that takes no job: where the queues cannot be read, the first that does.
+    shut, note = closed(machines) if machines else (None, "")
+    testers = pick(dict.fromkeys(machines, 0.0), shut) if machines else []
+    waits, jobs = dict[str, float](), dict[str, int]()
+    if machines:
+        asked = "the queues"
+        try:
+            waits, jobs = queues(machines)
+            testers = pick(waits, shut)
+            wait = waits[testers[0]]
+            asked = "the start of the run"
+            late = since_start()
+            left = (args.goal - late - SETUP) / OVER
+            shortest = target if wait > FREE else target / 2
+            target = min(max(left, shortest), target * 1.5)
+            said = f"the run started {minutes(late)} ago"
+        except urllib.error.HTTPError as error:
+            said = f"{asked}: no answer (HTTP {error.code})"
+        except Exception as error:  # whatever it is: the usual length
+            # Its kind, not its text: an error about a header has the token in it.
+            said = f"{asked}: no answer ({type(error).__name__})"
+    shards = pack(beside, alone, target, args.at_once, args.max_shards)
     # The files marked subprocess: `run` launches them with --subprocess.
     apart = [file for file, r in results.items() if r.get("subprocess")]
-    plan = {"times": source, "subprocess": apart, "shards": shards}
+    plan = {"times": source, "subprocess": apart, "shards": shards, "target": target}
     # The -m expression the tests were listed with: `run` gives it to every file.
     plan["markers"] = collected["markers"]
     Path(args.output).write_text(json.dumps(plan))
     if args.matrix:
-        jobs = [json.dumps({**fields, "shard": n}) for n in range(len(shards))]
-        # No brackets: a workflow joins the jobs of its environments into one list.
+        entries = []
+        for n in range(len(shards)):
+            tester = {"tester": testers[n % len(testers)]} if testers else {}
+            entries.append({"shard": n, **tester})
         with open(args.matrix[0], "a") as f:
-            f.write(f"{args.matrix[1]}={','.join(jobs)}\n")
+            f.write(f"{args.matrix[1]}={json.dumps(entries)}\n")
 
     print(
         f"times: {source['table']} on {source['ran_on']}, last {source['window']}, "
@@ -239,6 +415,18 @@ def run(args: argparse.Namespace) -> None:
     folders = Counter(file.split("/")[0] if "/" in file else "." for file in unknown)
     if folders:
         print("  by folder: " + ", ".join(f"{d} {n}" for d, n in folders.most_common()))
+    if machines:
+        print(f"{said}: shards of {minutes(target)}")
+        if note:
+            print(f"{note}: the first machine only")
+        for machine in machines:
+            mine = sum(testers[n % len(testers)] == machine for n in range(len(shards)))
+            queue = "not read"
+            if machine in waits:
+                queue = waiting(jobs[machine], waits[machine])
+            if shut and machine in shut:
+                queue += ", takes no job now"
+            print(f"  {machine}: {queue}: {mine} shards")
     parts = [part for shard in shards for part in (shard["alone"], *shard["lanes"])]
     cut = Counter(file for part in parts for file, tests in part.items() if tests)
     seconds = [shard["seconds"] for shard in shards]
